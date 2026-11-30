@@ -675,10 +675,13 @@ export class WebAutomator {
     this.estabelecimentoAtivo = atual;
 
     if (!esperado) {
-      // Conta ainda sem o valor certo: descobre as opções e registra.
-      const opcoes = await this.opcoesDoSeletor('ESTABELECIMENTO', 'por estabelecimento');
+      // Só registra o que está ativo. NAO abre o seletor: a tentativa de listar
+      // as opcoes pegava os elementos errados da tela ("5 | 10 | 20 | 30", o
+      // itens-por-pagina da tabela) e, pior, deixava um modal por cima — o
+      // clique seguinte em "Incluir contato assistencial" passou a estourar o
+      // tempo. Ler o estabelecimento ativo nao precisa abrir nada.
       this.passo(`Estabelecimento ativo: "${atual || '(não identificado)'}"`);
-      console.log(`[ESTAB conta=${this.opts.username}] ativo="${atual}" | opcoes=${opcoes.join(' | ') || '(nao lidas)'}`);
+      console.log(`[ESTAB conta=${this.opts.username}] ativo="${atual}"`);
       return;
     }
 
