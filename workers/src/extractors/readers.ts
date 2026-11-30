@@ -35,6 +35,33 @@ export function lerCsv(buffer: Buffer): Matriz {
   return linhas;
 }
 
+/**
+ * Texto de uma célula do Excel.
+ *
+ * O ExcelJS devolve OBJETO sempre que a célula não é um valor simples:
+ * fórmula ({formula, result}), texto formatado ({richText}), link
+ * ({text, hyperlink}) ou erro ({error}). O leitor antigo só tratava `text` e
+ * para o resto fazia String(obj) — que vira "[object Object]".
+ *
+ * Uma planilha com o CPF calculado por fórmula chegou assim: 1019 fichas com
+ * documento "[object Object]" e data vazia, todas paradas em pendência.
+ *
+ * Objeto desconhecido vira null de propósito: campo vazio o sistema marca como
+ * incerto e alguém olha; "[object Object]" passa por dado preenchido.
+ */
+function textoDaCelula(v: unknown): string | null {
+  if (v === null || v === undefined) return null;
+  if (v instanceof Date) return v.toISOString();
+  if (typeof v !== 'object') return String(v);
+  const o = v as Record<string, unknown>;
+  if ('result' in o) return textoDaCelula(o.result); // fórmula: vale o resultado
+  if ('richText' in o && Array.isArray(o.richText)) {
+    return (o.richText as { text?: unknown }[]).map((p) => String(p?.text ?? '')).join('') || null;
+  }
+  if ('text' in o) return textoDaCelula(o.text);
+  return null; // #N/A, #VALOR! e qualquer coisa que não saibamos ler
+}
+
 export async function lerExcel(buffer: Buffer): Promise<Matriz> {
   const wb = new ExcelJS.Workbook();
   await wb.xlsx.load(buffer as unknown as ArrayBuffer);
@@ -46,11 +73,7 @@ export async function lerExcel(buffer: Buffer): Promise<Matriz> {
     // row.values é 1-indexed (índice 0 é vazio).
     const arr = row.values as unknown[];
     for (let i = 1; i < arr.length; i++) {
-      const v = arr[i];
-      if (v === null || v === undefined) valores.push(null);
-      else if (v instanceof Date) valores.push(v.toISOString());
-      else if (typeof v === 'object' && 'text' in (v as object)) valores.push(String((v as { text: unknown }).text));
-      else valores.push(String(v));
+      valores.push(textoDaCelula(arr[i]));
     }
     linhas.push(valores);
   });
