@@ -692,10 +692,14 @@ export class WebAutomator {
     const agora = await this.estabelecimentoAtual();
     this.estabelecimentoAtivo = agora;
     if (!trocou || !this.mesmoTexto(agora, esperado)) {
+      // Lista o que a conta enxerga: sem isso, quem le o erro nao sabe o que
+      // preencher na configuracao, e so o portal tem essa informacao.
+      const opcoes = await this.opcoesDoSeletor('ESTABELECIMENTO', 'por estabelecimento').catch(() => []);
       throw new EstabelecimentoErradoError(
         `A conta está no estabelecimento "${agora || 'desconhecido'}" e o configurado é "${esperado}". ` +
           'Nenhuma ficha será cadastrada: no CMD o contato pertence ao estabelecimento ativo, ' +
-          'então cadastrar aqui lançaria no lugar errado.',
+          'então cadastrar aqui lançaria no lugar errado.' +
+          (opcoes.length ? ` Esta conta pode usar: ${opcoes.join(' | ')}.` : ''),
       );
     }
     this.passo(`Estabelecimento confirmado: "${agora}".`);
