@@ -1,4 +1,4 @@
-import { chromium, type Browser, type BrowserContext, type Page, type CDPSession, type Response } from 'playwright';
+import { chromium, type Browser, type BrowserContext, type Page, type CDPSession, type Response, type Locator } from 'playwright';
 import { connection } from '../lib/redis';
 import { generateTotp } from './totp';
 import { limparNomeMedico } from '../extractors/aliases';
@@ -39,6 +39,13 @@ export class ProfessionalNotFoundError extends Error {}
  * não adianta repetir, a ficha vai para Pendências para alguém decidir.
  */
 export class ProfissionalAmbiguoError extends ProfessionalNotFoundError {}
+
+/**
+ * A conta esta num estabelecimento diferente do configurado. Para a lista
+ * inteira: no CMD o contato pertence ao estabelecimento ativo, entao seguir
+ * aqui lancaria tudo no lugar errado — como ja aconteceu com 673 cirurgias.
+ */
+export class EstabelecimentoErradoError extends Error {}
 
 
 /** Remove acentos, título (Dr./Dra.) e sufixo de CRM para comparar nomes. */
@@ -182,6 +189,8 @@ export interface AutomatorOpts {
   cid9Mais?: string; // paciente acima de 9 anos
   // Perfil a selecionar DENTRO do CMD-COLETA depois do login. Vazio = nao mexe.
   perfilCmd?: string;
+  // Estabelecimento que esta conta deve usar. Vazio = so registra, nao trava.
+  estabelecimentoCmd?: string;
   // Corta o login no meio se o usuário parou/pausou/excluiu o envio — assim o
   // laço de até 5 min não segue rodando "fantasma" com o navegador aberto.
   abortou?: () => Promise<boolean>;
@@ -230,6 +239,8 @@ export class WebAutomator {
   page: Page | null = null;
   /** Profissional que o portal realmente recebeu no ultimo cadastro. */
   private profissionalEscolhido: string | null = null;
+  /** Estabelecimento ativo no portal nesta sessao. */
+  private estabelecimentoAtivo: string | null = null;
 
   private cdp: CDPSession | null = null;
 
@@ -238,6 +249,11 @@ export class WebAutomator {
   /** Opcao de profissional usada no ultimo cadastro (para auditoria). */
   get ultimoProfissional(): string | null {
     return this.profissionalEscolhido;
+  }
+
+  /** Estabelecimento em que esta sessao esta cadastrando (para auditoria). */
+  get ultimoEstabelecimento(): string | null {
+    return this.estabelecimentoAtivo;
   }
 
   private passo(d: string) {
@@ -535,6 +551,7 @@ export class WebAutomator {
 
     await this.dispensarModalSair();
     await this.selecionarPerfilCmd();
+    await this.ajustarEstabelecimento();
     this.passo('Login concluído — CMD-COLETA aberto.');
   }
 
@@ -625,6 +642,116 @@ export class WebAutomator {
         'Não é senha nem 2FA: o acesso é barrado antes da tela de login.' +
         (id ? ` Identificador de suporte do portal: ${id}.` : ''),
     );
+  }
+
+  /** Texto do estabelecimento ativo na barra lateral (sem abrir o seletor). */
+  private async estabelecimentoAtual(): Promise<string> {
+    const page = this.page;
+    if (!page) return '';
+    const alvo = page.locator('xpath=//*[normalize-space(text())="ESTABELECIMENTO"]/following::*[1]').first();
+    const txt = await alvo.innerText({ timeout: 4000 }).catch(() => '');
+    return txt.replace(/\s+/g, ' ').trim();
+  }
+
+  /**
+   * Garante que a ficha vai para o estabelecimento certo.
+   *
+   * No CMD o contato pertence ao ESTABELECIMENTO da barra lateral, não ao
+   * login: o campo do formulário só diz "foi em estabelecimento de terceiro?",
+   * e respondemos "Não" — ou seja, herda o que estiver selecionado. Como o robô
+   * nunca tocava nesse seletor, cadastrava no que a conta abrisse por padrão.
+   * Foi assim que 673 cirurgias de um cliente entraram no estabelecimento de
+   * outro, sem deixar rastro, porque nada disso era gravado.
+   *
+   * Sem valor configurado: só descobre e registra (inclusive as opções, para
+   * sabermos o que preencher). Com valor: seleciona e ABORTA se não conseguir —
+   * cadastrar no lugar errado é pior que não cadastrar.
+   */
+  private async ajustarEstabelecimento(): Promise<void> {
+    const page = this.page;
+    if (!page) return;
+    const esperado = (this.opts.estabelecimentoCmd ?? '').trim();
+    const atual = await this.estabelecimentoAtual();
+    this.estabelecimentoAtivo = atual;
+
+    if (!esperado) {
+      // Conta ainda sem o valor certo: descobre as opções e registra.
+      const opcoes = await this.opcoesDoSeletor('ESTABELECIMENTO', 'por estabelecimento');
+      this.passo(`Estabelecimento ativo: "${atual || '(não identificado)'}"`);
+      console.log(`[ESTAB conta=${this.opts.username}] ativo="${atual}" | opcoes=${opcoes.join(' | ') || '(nao lidas)'}`);
+      return;
+    }
+
+    if (atual && this.mesmoTexto(atual, esperado)) {
+      this.passo(`Estabelecimento "${esperado}" já ativo.`);
+      return;
+    }
+
+    this.passo(`Trocando o estabelecimento para "${esperado}"...`);
+    const trocou = await this.escolherNoSeletor('ESTABELECIMENTO', 'por estabelecimento', esperado);
+    const agora = await this.estabelecimentoAtual();
+    this.estabelecimentoAtivo = agora;
+    if (!trocou || !this.mesmoTexto(agora, esperado)) {
+      throw new EstabelecimentoErradoError(
+        `A conta está no estabelecimento "${agora || 'desconhecido'}" e o configurado é "${esperado}". ` +
+          'Nenhuma ficha será cadastrada: no CMD o contato pertence ao estabelecimento ativo, ' +
+          'então cadastrar aqui lançaria no lugar errado.',
+      );
+    }
+    this.passo(`Estabelecimento confirmado: "${agora}".`);
+  }
+
+  /** Compara ignorando acento, caixa e espaço repetido. */
+  private mesmoTexto(a: string, b: string): boolean {
+    return normalize(a) === normalize(b);
+  }
+
+  /** Abre um seletor da barra lateral e devolve as opções, deixando-o fechado. */
+  private async opcoesDoSeletor(rotulo: string, placeholder: string): Promise<string[]> {
+    const page = this.page;
+    if (!page) return [];
+    const busca = page.locator(`input[placeholder*="${placeholder}" i]`).first();
+    if (!(await this.abrirSeletor(rotulo, busca))) return [];
+    const itens = await page.locator('li, [role="option"]').allInnerTexts().catch(() => []);
+    await page.keyboard.press('Escape').catch(() => {});
+    await page.waitForTimeout(400);
+    return itens.map((t) => t.replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 12);
+  }
+
+  /** Abre o seletor da barra lateral; confirma pelo campo de busca do modal. */
+  private async abrirSeletor(rotulo: string, busca: Locator): Promise<boolean> {
+    const page = this.page!;
+    const formas = [
+      () => page.locator(`xpath=//*[normalize-space(text())="${rotulo}"]/following::*[1]`).first().click({ timeout: 4000 }),
+      () => page.getByText(rotulo, { exact: true }).first().click({ timeout: 4000 }),
+      () => page.locator(`xpath=//*[normalize-space(text())="${rotulo}"]/..`).first().click({ timeout: 4000 }),
+    ];
+    for (const abrir of formas) {
+      await abrir().catch(() => {});
+      if (await busca.isVisible({ timeout: 2500 }).catch(() => false)) return true;
+    }
+    return false;
+  }
+
+  /** Abre o seletor, filtra pelo alvo e clica na opção exata. */
+  private async escolherNoSeletor(rotulo: string, placeholder: string, alvo: string): Promise<boolean> {
+    const page = this.page;
+    if (!page) return false;
+    const busca = page.locator(`input[placeholder*="${placeholder}" i]`).first();
+    if (!(await this.abrirSeletor(rotulo, busca))) {
+      this.passo(`Não consegui abrir o seletor de ${rotulo.toLowerCase()}.`);
+      return false;
+    }
+    await busca.fill(alvo).catch(() => {});
+    await page.waitForTimeout(700);
+    const clicou = await page.getByText(alvo, { exact: false }).last()
+      .click({ timeout: 6000 }).then(() => true).catch(() => false);
+    if (!clicou) { await page.keyboard.press('Escape').catch(() => {}); return false; }
+    // A troca recarrega a tela; espera a lista voltar antes de seguir.
+    await page.waitForTimeout(5000);
+    await page.getByRole('button', { name: 'Incluir contato assistencial' }).first()
+      .waitFor({ state: 'visible', timeout: 45_000 }).catch(() => {});
+    return true;
   }
 
   private async dispensarModalSair(): Promise<void> {

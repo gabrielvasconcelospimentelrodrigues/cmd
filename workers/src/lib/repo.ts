@@ -17,6 +17,8 @@ export interface ContaInfo extends JanelaConfig {
   delay_inicio_minutos: number;
   // Perfil a selecionar DENTRO do CMD-COLETA apos o login (null = nao mexer).
   cmd_perfil: string | null;
+  // Estabelecimento que esta conta deve usar no CMD (null = so registrar).
+  cmd_estabelecimento: string | null;
 }
 
 export interface UploadComConta {
@@ -310,7 +312,7 @@ export async function marcarPaciente(
   id: number,
   status: string,
   errorMessage = '',
-  extra?: { data_nascimento?: string | null; idade_no_atendimento?: number | null; profissional_cmd?: string | null },
+  extra?: { data_nascimento?: string | null; idade_no_atendimento?: number | null; profissional_cmd?: string | null; estabelecimento_cmd?: string | null },
 ): Promise<void> {
   const patch: Record<string, unknown> = {
     status,
@@ -325,6 +327,8 @@ export async function marcarPaciente(
   // Sob qual profissional a ficha entrou no portal — pergunta de faturamento,
   // e ate aqui a resposta so existia no log tecnico, que rotaciona e some.
   if (extra?.profissional_cmd) patch.profissional_cmd = extra.profissional_cmd;
+  // Onde a ficha entrou: e o estabelecimento que define a quem ela pertence.
+  if (extra?.estabelecimento_cmd) patch.estabelecimento_cmd = extra.estabelecimento_cmd;
   await (supabaseAdmin as any).from('patient_records').update(patch).eq('id', id);
 }
 
@@ -408,7 +412,7 @@ export async function getUploadComConta(uploadId: number): Promise<UploadComCont
     .from('uploads')
     .select(
       'id, status, clinic_account_id, empresa_id, terminal_slot, file_path, mapeamento_campos, patients_registered, patients_errored, registro_iniciado_em, retry_rounds, ' +
-        'clinic_accounts:clinic_account_id (id, tenant_id, empresa_id, is_enabled, cmd_username, cmd_password_encrypted, mfa_secret_encrypted, cid_padrao, cid_oci_0_8, cid_9_mais, cmd_perfil, dias_execucao, horario_inicio_execucao, horario_fim_execucao, pausa_inicio, pausa_fim, delay_inicio_minutos)',
+        'clinic_accounts:clinic_account_id (id, tenant_id, empresa_id, is_enabled, cmd_username, cmd_password_encrypted, mfa_secret_encrypted, cid_padrao, cid_oci_0_8, cid_9_mais, cmd_perfil, cmd_estabelecimento, dias_execucao, horario_inicio_execucao, horario_fim_execucao, pausa_inicio, pausa_fim, delay_inicio_minutos)',
     )
     .eq('id', uploadId)
     .single();

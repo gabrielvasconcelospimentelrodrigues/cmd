@@ -9,7 +9,7 @@ import { proximaJanelaPermitida } from '../scheduling';
 import { verificarAcessoAutomacao } from '../lib/acesso';
 import { withLock } from '../lib/lock';
 import { decrypt } from '../lib/crypto';
-import { WebAutomator, ProfessionalNotFoundError, LoginAbortadoError, PortalBloqueadoError, calcularIdade, type PatientData } from '../automation/web-automation';
+import { WebAutomator, ProfessionalNotFoundError, LoginAbortadoError, PortalBloqueadoError, EstabelecimentoErradoError, calcularIdade, type PatientData } from '../automation/web-automation';
 import { getMotorConfig, MOTOR_CONFIG_PADRAO } from '../lib/motor-config';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -210,6 +210,8 @@ export function startRegistrationWorker(): Worker<UploadJob> {
             cid9Mais: conta.cid_9_mais,
             // Perfil interno do CMD (so as contas que precisam o tem gravado).
             perfilCmd: conta.cmd_perfil ?? undefined,
+            // Estabelecimento esperado — vazio ainda so registra, nao trava.
+            estabelecimentoCmd: conta.cmd_estabelecimento ?? undefined,
           });
           let precisaRetomar = false; // travou → pausa, alerta, retoma em 30s
           let abortado = false; // usuário parou/excluiu durante o login → para limpo
@@ -222,6 +224,14 @@ export function startRegistrationWorker(): Worker<UploadJob> {
               if (e instanceof LoginAbortadoError) {
                 await logEntry(uploadId, 'WARN', 'Login interrompido — envio parado/excluído pelo usuário.');
                 abortado = true;
+              } else if (e instanceof EstabelecimentoErradoError) {
+                // Lancar no estabelecimento errado e pior que nao lancar: o
+                // contato passa a pertencer a outra clinica, e desfazer e
+                // manual, ficha por ficha.
+                await logEntry(uploadId, 'ERROR', `⛔ ${(e as Error).message} Lista pausada.`);
+                await connection.set(`ctrl:pause:${uploadId}`, '1', 'EX', 86400).catch(() => {});
+                abortado = true;
+                bloqueado = true;
               } else if (e instanceof PortalBloqueadoError) {
                 // Sem acesso ao portal nada anda: insistir a cada 30s so acumula
                 // tentativa e esconde a causa. Pausa de verdade (flag no Redis,
@@ -303,6 +313,7 @@ export function startRegistrationWorker(): Worker<UploadJob> {
                   data_nascimento: pd.dataNascimento ? pd.dataNascimento.toISOString().slice(0, 10) : null,
                   idade_no_atendimento: idade,
                   profissional_cmd: automator.ultimoProfissional,
+                  estabelecimento_cmd: automator.ultimoEstabelecimento,
                 });
                 await registrarExecucao({ tenantId: conta.tenant_id, empresaId: conta.empresa_id, clinicAccountId: conta.id, uploadId, patientId: p.id });
                 registered++;
