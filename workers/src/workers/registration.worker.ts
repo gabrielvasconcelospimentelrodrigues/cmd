@@ -302,6 +302,7 @@ export function startRegistrationWorker(): Worker<UploadJob> {
                 await marcarPaciente(p.id, 'registered', '', {
                   data_nascimento: pd.dataNascimento ? pd.dataNascimento.toISOString().slice(0, 10) : null,
                   idade_no_atendimento: idade,
+                  profissional_cmd: automator.ultimoProfissional,
                 });
                 await registrarExecucao({ tenantId: conta.tenant_id, empresaId: conta.empresa_id, clinicAccountId: conta.id, uploadId, patientId: p.id });
                 registered++;

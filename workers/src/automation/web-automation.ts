@@ -33,6 +33,13 @@ const PROCEDURE_CODES: Record<number, [string, string]> = {
 };
 
 export class ProfessionalNotFoundError extends Error {}
+/**
+ * O nome da ficha serve para mais de um profissional do estabelecimento.
+ * Herda de ProfessionalNotFoundError de propósito: a conduta é a mesma —
+ * não adianta repetir, a ficha vai para Pendências para alguém decidir.
+ */
+export class ProfissionalAmbiguoError extends ProfessionalNotFoundError {}
+
 
 /** Remove acentos, título (Dr./Dra.) e sufixo de CRM para comparar nomes. */
 function normalize(text: string): string {
@@ -89,6 +96,29 @@ function findBestMatch(target: string, options: string[], cutoff = 0.6): string 
     if (r >= closeScore) { closeScore = r; close = opt; }
   }
   return close;
+}
+
+/**
+ * Todas as opções do portal que servem para o nome procurado.
+ *
+ * Existe separado de findBestMatch porque aqui a CONTAGEM importa. Com duas ou
+ * mais, não há como saber qual é o médico certo — e "ficar com a primeira" foi
+ * o que lançou 59 cirurgias de um cliente sob o profissional errado, porque a
+ * planilha trazia só "Lucas" e o estabelecimento tinha mais de um.
+ */
+export function candidatosProfissional(alvo: string, opcoes: string[]): string[] {
+  const alvoNorm = normalize(alvo);
+  if (!alvoNorm) return [];
+  // As opções vêm como "CNS - NOME", então conter o nome já é candidatura.
+  const contem = opcoes.filter((o) => {
+    const n = normalize(o);
+    return n.includes(alvoNorm) || alvoNorm.includes(n);
+  });
+  if (contem.length) return contem;
+  // Nenhuma contém: cai na aproximação (erro de digitação, OCR), que por
+  // natureza devolve no máximo uma.
+  const aprox = findBestMatch(alvo, opcoes);
+  return aprox ? [aprox] : [];
 }
 
 /** Converte dd/mm/aaaa (ou aaaa-mm-dd) → Date local. */
@@ -198,9 +228,17 @@ export class WebAutomator {
   private browser: Browser | null = null;
   private context: BrowserContext | null = null;
   page: Page | null = null;
+  /** Profissional que o portal realmente recebeu no ultimo cadastro. */
+  private profissionalEscolhido: string | null = null;
+
   private cdp: CDPSession | null = null;
 
   constructor(private opts: AutomatorOpts) {}
+
+  /** Opcao de profissional usada no ultimo cadastro (para auditoria). */
+  get ultimoProfissional(): string | null {
+    return this.profissionalEscolhido;
+  }
 
   private passo(d: string) {
     this.opts.onStep?.(d);
@@ -904,6 +942,7 @@ export class WebAutomator {
   /** Busca o médico no select 'profissional' e seleciona a opção mais próxima. */
   private async selecionarProfissional(medicoNome: string): Promise<void> {
     // Limpa o registro do conselho ("- CRM AM 10408") — o CMD busca só pelo nome.
+    this.profissionalEscolhido = null;
     const nome = limparNomeMedico(medicoNome);
     if (!nome) throw new ProfessionalNotFoundError('Médico não informado na ficha (nome, CNS ou CPF do profissional).');
     const page = this.page!;
@@ -921,10 +960,23 @@ export class WebAutomator {
     await inputBox.pressSequentially(termoBusca, { delay: 100 });
     await page.waitForTimeout(2500);
     const opcoes = await container.locator('.suggestions-container.is-visible li').allInnerTexts();
-    const match = ehNumero
-      ? (opcoes.find((o) => o.replace(/\D/g, '').includes(digitos)) ?? null)
-      : findBestMatch(nome, opcoes);
+    let match: string | null;
+    if (ehNumero) {
+      match = opcoes.find((o) => o.replace(/\D/g, '').includes(digitos)) ?? null;
+    } else {
+      // Mais de um profissional atende pelo nome da ficha: NAO escolhe. Quem
+      // decide e o operador, com o nome completo, o CNS ou o CPF na planilha.
+      const candidatos = candidatosProfissional(nome, opcoes);
+      if (candidatos.length > 1) {
+        throw new ProfissionalAmbiguoError(
+          `'${nome}' serve para ${candidatos.length} profissionais no portal: ${candidatos.join(' | ')}. ` +
+            'Informe o nome completo, o CNS ou o CPF do profissional na planilha.',
+        );
+      }
+      match = candidatos[0] ?? null;
+    }
     if (!match) throw new ProfessionalNotFoundError(`Profissional '${nome}' não encontrado no portal. Opções vistas: ${opcoes.join(' | ')}`);
+    this.profissionalEscolhido = match;
     await container.getByText(match, { exact: false }).first().click();
     await page.waitForTimeout(500);
   }

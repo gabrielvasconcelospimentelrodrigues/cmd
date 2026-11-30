@@ -310,7 +310,7 @@ export async function marcarPaciente(
   id: number,
   status: string,
   errorMessage = '',
-  extra?: { data_nascimento?: string | null; idade_no_atendimento?: number | null },
+  extra?: { data_nascimento?: string | null; idade_no_atendimento?: number | null; profissional_cmd?: string | null },
 ): Promise<void> {
   const patch: Record<string, unknown> = {
     status,
@@ -322,6 +322,9 @@ export async function marcarPaciente(
   if (extra?.idade_no_atendimento !== null && extra?.idade_no_atendimento !== undefined) {
     patch.idade_no_atendimento = extra.idade_no_atendimento;
   }
+  // Sob qual profissional a ficha entrou no portal — pergunta de faturamento,
+  // e ate aqui a resposta so existia no log tecnico, que rotaciona e some.
+  if (extra?.profissional_cmd) patch.profissional_cmd = extra.profissional_cmd;
   await (supabaseAdmin as any).from('patient_records').update(patch).eq('id', id);
 }
 
