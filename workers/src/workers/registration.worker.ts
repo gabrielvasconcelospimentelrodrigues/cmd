@@ -9,7 +9,7 @@ import { proximaJanelaPermitida } from '../scheduling';
 import { verificarAcessoAutomacao } from '../lib/acesso';
 import { withLock } from '../lib/lock';
 import { decrypt } from '../lib/crypto';
-import { WebAutomator, ProfessionalNotFoundError, LoginAbortadoError, PortalBloqueadoError, EstabelecimentoErradoError, calcularIdade, type PatientData } from '../automation/web-automation';
+import { WebAutomator, ProfessionalNotFoundError, LoginAbortadoError, PortalBloqueadoError, EstabelecimentoErradoError, MfaRecusadoError, calcularIdade, type PatientData } from '../automation/web-automation';
 import { getMotorConfig, MOTOR_CONFIG_PADRAO } from '../lib/motor-config';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -235,6 +235,14 @@ export function startRegistrationWorker(): Worker<UploadJob> {
                 // Lancar no estabelecimento errado e pior que nao lancar: o
                 // contato passa a pertencer a outra clinica, e desfazer e
                 // manual, ficha por ficha.
+                await logEntry(uploadId, 'ERROR', `⛔ ${(e as Error).message} Lista pausada.`);
+                await connection.set(`ctrl:pause:${uploadId}`, '1', 'EX', 86400).catch(() => {});
+                abortado = true;
+                bloqueado = true;
+              } else if (e instanceof MfaRecusadoError) {
+                // Chave de 2 etapas velha: cada tentativa queima ~6 min e
+                // termina igual. Para a lista e deixa o motivo no log, senao
+                // o watchdog reenfileira para sempre sem ninguem perceber.
                 await logEntry(uploadId, 'ERROR', `⛔ ${(e as Error).message} Lista pausada.`);
                 await connection.set(`ctrl:pause:${uploadId}`, '1', 'EX', 86400).catch(() => {});
                 abortado = true;

@@ -211,6 +211,14 @@ export class LoginAbortadoError extends Error {}
 export class PortalBloqueadoError extends Error {}
 
 /**
+ * O portal recusou o codigo de 2 etapas varias vezes, cada uma com um codigo
+ * novo. Nao e falha de rede nem de relogio: a chave guardada nao corresponde
+ * mais ao autenticador da conta. Repetir nao resolve — a lista para e alguem
+ * troca a chave.
+ */
+export class MfaRecusadoError extends Error {}
+
+/**
  * Saída do navegador por proxy, vinda de PROXY_URL — por exemplo
  * `http://usuario:senha@host:3128` ou `socks5://host:1080`.
  *
@@ -318,6 +326,22 @@ export class WebAutomator {
 
   private gerarMfa(): string {
     return generateTotp(this.opts.mfaSecret);
+  }
+
+  /**
+   * Espera virar a janela de 30s do TOTP.
+   *
+   * Sem isso, repetir a tentativa manda o MESMO codigo de novo — e o portal
+   * recusa codigo repetido, entao a retentativa nasceria morta. Espera no
+   * maximo 31s, o tamanho de uma janela.
+   */
+  private async esperarProximaJanelaTotp(page: Page): Promise<void> {
+    const janela = () => Math.floor(Date.now() / 1000 / 30);
+    const agora = janela();
+    const limite = Date.now() + 31_000;
+    while (janela() === agora && Date.now() < limite) {
+      await page.waitForTimeout(1000);
+    }
   }
 
   /**
@@ -429,17 +453,31 @@ export class WebAutomator {
     if (telaLogin) {
       await page.waitForSelector('#password');
       this.passo('Preenchendo usuário e senha...');
-      // Código MFA expira em ~30s — até 3 tentativas com código novo.
+      // Codigo MFA recusado NAO fazia o laco repetir: a condicao olhava so o
+      // campo de usuario, que nao reaparece quando o portal recusa o codigo —
+      // ele continua na tela de MFA, com o aviso "Codigo MFA invalido". O robo
+      // saia do laco achando que entrou e ficava 5 min esperando um painel que
+      // nunca vinha, relogava, e repetia para sempre. Agora cada recusa vale
+      // uma tentativa nova, com codigo de uma janela diferente.
+      let recusasMfa = 0;
       for (let tentativa = 0; tentativa < 3; tentativa++) {
-        await page.fill('#username', this.opts.username);
-        await page.fill('#password', this.opts.password);
-        await page.click('#entrar');
+        // Ja parado na tela de MFA (codigo recusado): nao refaz usuario/senha.
+        const naTelaMfa = await page.locator('#codigo').isVisible().catch(() => false);
+        if (!naTelaMfa) {
+          await page.fill('#username', this.opts.username);
+          await page.fill('#password', this.opts.password);
+          await page.click('#entrar');
+        }
 
         // Tela de MFA?
         try {
           await page.waitForSelector('#codigo', { timeout: 8000 });
           this.passo('Validando autenticação em duas etapas (MFA)...');
           if (!this.opts.mfaSecret) throw new Error('Conta exige MFA mas mfa_secret não foi configurado.');
+          // O portal recusa codigo repetido. Depois de uma recusa, espera virar
+          // a janela de 30s para mandar um codigo de verdade diferente.
+          if (tentativa > 0) await this.esperarProximaJanelaTotp(page);
+          await page.fill('#codigo', '');
           await page.fill('#codigo', this.gerarMfa());
           await page.click('#prosseguir');
         } catch (e) {
@@ -451,7 +489,21 @@ export class WebAutomator {
         await page.waitForTimeout(3000);
         const userVisible = (await page.locator('#username').count()) > 0 && (await page.locator('#username').isVisible().catch(() => false));
         if (userVisible) continue;
+        // Continuar na tela de MFA = codigo recusado.
+        if (await page.locator('#codigo').isVisible().catch(() => false)) {
+          recusasMfa++;
+          this.passo(`Código de 2 etapas recusado pelo portal (${recusasMfa}ª vez) — tentando com um código novo...`);
+          continue;
+        }
         break;
+      }
+      if (recusasMfa >= 3) {
+        throw new MfaRecusadoError(
+          'O portal recusou o código de 2 etapas três vezes seguidas, cada uma com um código novo. ' +
+            'Isso quase sempre significa que o autenticador desta conta foi recadastrado no gov.br/DATASUS ' +
+            'e a chave guardada aqui ficou velha. Refaça o 2FA e atualize a chave no cadastro da conta. ' +
+            'Insistir não resolve: a lista fica parada até a chave ser trocada.',
+        );
       }
     }
 
