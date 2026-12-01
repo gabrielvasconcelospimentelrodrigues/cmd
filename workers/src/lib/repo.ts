@@ -419,3 +419,113 @@ export async function getUploadComConta(uploadId: number): Promise<UploadComCont
   if (error) throw new Error(`Upload #${uploadId} não encontrado: ${error.message}`);
   return data as unknown as UploadComConta;
 }
+
+/**
+ * Unidades (ESTABELECIMENTO do CMD) em que esta conta já cadastrou ficha.
+ *
+ * Serve para travar a conta sozinha, sem depender de ninguém configurar nada:
+ * uma conta que sempre lançou na mesma unidade não tem motivo para mudar, e se
+ * mudar é porque o portal abriu em outra — exatamente o que levou 673 cirurgias
+ * de um cliente para o estabelecimento de outro.
+ *
+ * Mais de um valor = a conta já lançou em lugares diferentes. Aí não há o que
+ * adivinhar: o robô para e alguém confere.
+ */
+export async function estabelecimentosUsados(clinicAccountId: number): Promise<string[]> {
+  const { data, error } = await supabaseAdmin
+    .from('patient_records')
+    .select('estabelecimento_cmd')
+    .eq('clinic_account_id', clinicAccountId)
+    .not('estabelecimento_cmd', 'is', null)
+    .in('status', ['registered', 'verified_ok', 'verified_divergent']);
+  if (error) return [];
+  const vistos = new Map<string, string>();
+  for (const r of (data ?? []) as { estabelecimento_cmd: string | null }[]) {
+    const bruto = (r.estabelecimento_cmd ?? '').replace(/\s+/g, ' ').trim();
+    if (!bruto) continue;
+    const chave = bruto
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toUpperCase();
+    if (!vistos.has(chave)) vistos.set(chave, bruto);
+  }
+  return [...vistos.values()].sort();
+}
+
+/**
+ * Duplicidade ENTRE EMPRESAS: o mesmo paciente, na mesma data e modalidade, já
+ * cadastrado por OUTRO assinante.
+ *
+ * `marcarDuplicados` só olha dentro do próprio assinante, e por isso dez
+ * pacientes foram cadastrados duas vezes — uma pela Carreta 2 e uma pelo
+ * Instituto. No CMD o contato é único por paciente+data: o segundo envio é
+ * recusado ou vira conflito de faturamento entre dois clientes.
+ *
+ * Aqui nada é descartado: a ficha vai para PENDÊNCIAS com o aviso de que outra
+ * empresa já cadastrou, e quem decide é gente — se for mesmo para enviar,
+ * `forcar_cadastro` passa por cima. Retorna quantas foram barradas.
+ */
+export async function marcarDuplicadosDeOutraEmpresa(uploadId: number, tenantId: number): Promise<number> {
+  const mod = (m: string | null | undefined) => (m === 'catarata' ? 'catarata' : 'oci');
+  const pendentes = await lerTudo<{ id: number; cns: string | null; data_atendimento: string | null; modalidade: string | null; forcar_cadastro?: boolean }>(
+    (de, ate) => supabaseAdmin
+      .from('patient_records')
+      .select('id, cns, data_atendimento, modalidade, forcar_cadastro')
+      .eq('upload_id', uploadId)
+      .eq('status', 'pending_registration')
+      .order('id', { ascending: true })
+      .range(de, ate) as any,
+  );
+  const alvos = pendentes.filter((p) => p.cns && p.data_atendimento && !p.forcar_cadastro);
+  if (alvos.length === 0) return 0;
+
+  // Contas de TODOS os outros assinantes. Sem elas não há com o que comparar.
+  const { data: outras } = await supabaseAdmin
+    .from('clinic_accounts')
+    .select('id, tenant_id')
+    .neq('tenant_id', tenantId);
+  const idsOutras = (outras ?? []).map((c) => c.id);
+  if (idsOutras.length === 0) return 0;
+
+  // Busca só os CNS desta lista, em blocos — a tabela inteira de outro cliente
+  // não interessa e seria leitura grande à toa.
+  const cnsUnicos = [...new Set(alvos.map((p) => p.cns as string))];
+  const jaDeOutra = new Set<string>();
+  const BLOCO = 150;
+  for (let i = 0; i < cnsUnicos.length; i += BLOCO) {
+    const fatia = cnsUnicos.slice(i, i + BLOCO);
+    const achados = await lerTudo<{ cns: string | null; data_atendimento: string | null; modalidade: string | null }>(
+      (de, ate) => supabaseAdmin
+        .from('patient_records')
+        .select('cns, data_atendimento, modalidade')
+        .in('clinic_account_id', idsOutras)
+        .in('cns', fatia)
+        .in('status', ['registered', 'verified_ok', 'verified_divergent', 'done_manually'])
+        .order('id', { ascending: true })
+        .range(de, ate) as any,
+    );
+    for (const r of achados) {
+      if (r.cns && r.data_atendimento) jaDeOutra.add(`${r.cns}|${r.data_atendimento}|${mod(r.modalidade)}`);
+    }
+  }
+  if (jaDeOutra.size === 0) return 0;
+
+  const barrar = alvos
+    .filter((p) => jaDeOutra.has(`${p.cns}|${p.data_atendimento}|${mod(p.modalidade)}`))
+    .map((p) => p.id);
+  if (barrar.length === 0) return 0;
+
+  for (let i = 0; i < barrar.length; i += 500) {
+    await supabaseAdmin
+      .from('patient_records')
+      .update({
+        status: 'needs_review',
+        error_message:
+          'Este paciente, nesta data, já foi cadastrado por OUTRA empresa do sistema. ' +
+          'Não foi enviado para evitar cadastro em duplicidade no CMD. Confira de quem é o ' +
+          'atendimento; se for mesmo para enviar, marque "forçar cadastro".',
+      })
+      .in('id', barrar.slice(i, i + 500));
+  }
+  return barrar.length;
+}

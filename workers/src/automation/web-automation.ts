@@ -189,8 +189,12 @@ export interface AutomatorOpts {
   cid9Mais?: string; // paciente acima de 9 anos
   // Perfil a selecionar DENTRO do CMD-COLETA depois do login. Vazio = nao mexe.
   perfilCmd?: string;
-  // Estabelecimento que esta conta deve usar. Vazio = so registra, nao trava.
+  // Estabelecimento que esta conta deve usar. Vazio = cai no historico abaixo.
   estabelecimentoCmd?: string;
+  // Unidades em que esta conta JA cadastrou ficha. Sem valor configurado, uma
+  // conta com historico de uma unica unidade fica travada nela; com historico
+  // de mais de uma, o robo para em vez de escolher.
+  estabelecimentosJaUsados?: string[];
   // Corta o login no meio se o usuário parou/pausou/excluiu o envio — assim o
   // laço de até 5 min não segue rodando "fantasma" com o navegador aberto.
   abortou?: () => Promise<boolean>;
@@ -663,16 +667,44 @@ export class WebAutomator {
    * Foi assim que 673 cirurgias de um cliente entraram no estabelecimento de
    * outro, sem deixar rastro, porque nada disso era gravado.
    *
-   * Sem valor configurado: só descobre e registra (inclusive as opções, para
-   * sabermos o que preencher). Com valor: seleciona e ABORTA se não conseguir —
-   * cadastrar no lugar errado é pior que não cadastrar.
+   * A unidade esperada vem, nesta ordem:
+   *   1. do que está configurado na conta;
+   *   2. do histórico da própria conta, quando todas as fichas dela sempre
+   *      foram para a mesma unidade — a conta se trava sozinha, sem ninguém
+   *      precisar configurar nada;
+   *   3. de nada, e aí só registra (conta nova, primeira lista).
+   *
+   * Histórico com mais de uma unidade e nada configurado = a conta já lançou em
+   * lugares diferentes. Não há o que adivinhar: para a lista e alguém confere.
+   *
+   * Com unidade esperada: seleciona e ABORTA se não conseguir — cadastrar no
+   * lugar errado é pior que não cadastrar, porque desfazer é manual, ficha por
+   * ficha.
    */
   private async ajustarEstabelecimento(): Promise<void> {
     const page = this.page;
     if (!page) return;
-    const esperado = (this.opts.estabelecimentoCmd ?? '').trim();
+    const configurado = (this.opts.estabelecimentoCmd ?? '').trim();
+    const historico = (this.opts.estabelecimentosJaUsados ?? [])
+      .map((u) => u.replace(/\s+/g, ' ').trim())
+      .filter(Boolean);
     const atual = await this.estabelecimentoAtual();
     this.estabelecimentoAtivo = atual;
+
+    if (!configurado && historico.length > 1) {
+      throw new EstabelecimentoErradoError(
+        `Esta conta já cadastrou ficha em mais de uma unidade: ${historico.join(' | ')}. ` +
+          `Agora o portal abriu em "${atual || 'desconhecido'}". Nenhuma ficha será cadastrada ` +
+          'enquanto não ficar definido qual é a unidade certa desta conta, porque no CMD o ' +
+          'contato pertence à unidade ativa e corrigir depois é manual, ficha por ficha.',
+      );
+    }
+
+    const esperado = configurado || (historico.length === 1 ? historico[0] : '');
+    if (!configurado && esperado) {
+      this.passo(`Unidade desta conta pelo histórico: "${esperado}".`);
+      console.log(`[ESTAB conta=${this.opts.username}] travada pelo historico em "${esperado}"`);
+    }
 
     if (!esperado) {
       // Só registra o que está ativo. NAO abre o seletor: a tentativa de listar

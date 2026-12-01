@@ -3,7 +3,7 @@ import { bullConnection, connection } from '../lib/redis';
 import { QUEUE, type UploadJob, registrationQueue, verificationQueue } from '../queues';
 import { env } from '../config/env';
 import {
-  logEntry, setUploadStatus, getUploadComConta, listarPendentes, marcarPaciente, atualizarContadores, statusDoUpload, registrarExecucao, contarStatus, acrescentarTempoAtivo, jaCadastrado, marcarDuplicados, reenfileirarErros, terminaisContratados,
+  logEntry, setUploadStatus, getUploadComConta, listarPendentes, marcarPaciente, atualizarContadores, statusDoUpload, registrarExecucao, contarStatus, acrescentarTempoAtivo, jaCadastrado, marcarDuplicados, marcarDuplicadosDeOutraEmpresa, reenfileirarErros, terminaisContratados, estabelecimentosUsados,
 } from '../lib/repo';
 import { proximaJanelaPermitida } from '../scheduling';
 import { verificarAcessoAutomacao } from '../lib/acesso';
@@ -146,6 +146,10 @@ export function startRegistrationWorker(): Worker<UploadJob> {
         // (Vale também quando a extração dispara o registro automaticamente.)
         const dups = await marcarDuplicados(uploadId, conta.tenant_id);
         if (dups > 0) await logEntry(uploadId, 'WARN', `${dups} duplicado(s) encontrado(s) e enviado(s) para Pendências — não serão cadastrados.`);
+        // Duplicidade ENTRE empresas: o mesmo paciente/data já cadastrado por
+        // outro assinante. Vai para Pendências, nao para o CMD.
+        const dupsOutra = await marcarDuplicadosDeOutraEmpresa(uploadId, conta.tenant_id);
+        if (dupsOutra > 0) await logEntry(uploadId, 'WARN', `⚠️ ${dupsOutra} ficha(s) já cadastrada(s) por OUTRA empresa nesta mesma data — enviada(s) para Pendências. Confira de quem é o atendimento.`);
         const pendentes = await listarPendentes(uploadId);
         if (pendentes.length === 0) {
           await setUploadStatus(uploadId, 'done', { current_step: '', registro_concluido_em: new Date().toISOString() });
@@ -210,8 +214,11 @@ export function startRegistrationWorker(): Worker<UploadJob> {
             cid9Mais: conta.cid_9_mais,
             // Perfil interno do CMD (so as contas que precisam o tem gravado).
             perfilCmd: conta.cmd_perfil ?? undefined,
-            // Estabelecimento esperado — vazio ainda so registra, nao trava.
+            // Estabelecimento esperado. Sem valor configurado, o historico da
+            // propria conta trava a unidade (e para a lista se a conta ja
+            // lancou em mais de uma).
             estabelecimentoCmd: conta.cmd_estabelecimento ?? undefined,
+            estabelecimentosJaUsados: await estabelecimentosUsados(conta.id),
           });
           let precisaRetomar = false; // travou → pausa, alerta, retoma em 30s
           let abortado = false; // usuário parou/excluiu durante o login → para limpo

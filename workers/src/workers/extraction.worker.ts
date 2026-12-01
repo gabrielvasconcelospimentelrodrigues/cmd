@@ -2,7 +2,7 @@ import { Worker } from 'bullmq';
 import { bullConnection } from '../lib/redis';
 import { QUEUE, type UploadJob, registrationQueue } from '../queues';
 import { env } from '../config/env';
-import { logEntry, setUploadStatus, getUploadComConta, baixarArquivo, inserirPacientes, marcarFaltandoDados, marcarDuplicados } from '../lib/repo';
+import { logEntry, setUploadStatus, getUploadComConta, baixarArquivo, inserirPacientes, marcarFaltandoDados, marcarDuplicados, marcarDuplicadosDeOutraEmpresa } from '../lib/repo';
 import { extrairPacientes } from '../extractors';
 
 /**
@@ -44,8 +44,14 @@ export function startExtractionWorker(): Worker<UploadJob> {
       if (semDados > 0) await logEntry(uploadId, 'WARN', `${semDados} ficha(s) sem dado obrigatório (CNS/CPF, data ou médico) — enviada(s) para Pendências.`);
 
       await setUploadStatus(uploadId, 'extracting', { current_step: 'Verificando duplicidades...' });
-      const dups = await marcarDuplicados(uploadId, upload.clinic_accounts?.tenant_id ?? 0);
-      if (dups > 0) await logEntry(uploadId, 'WARN', `${dups} duplicado(s) (já cadastrado no nosso sistema) — enviado(s) para Pendências, não serão recadastrados.`);
+      const tenantIdDup = upload.clinic_accounts?.tenant_id ?? 0;
+      const dupsProprios = await marcarDuplicados(uploadId, tenantIdDup);
+      if (dupsProprios > 0) await logEntry(uploadId, 'WARN', `${dupsProprios} duplicado(s) (já cadastrado no nosso sistema) — enviado(s) para Pendências, não serão recadastrados.`);
+      // E os que OUTRA empresa já cadastrou: no CMD o contato é unico por
+      // paciente+data, entao o segundo envio vira conflito entre dois clientes.
+      const dupsOutra = await marcarDuplicadosDeOutraEmpresa(uploadId, tenantIdDup);
+      if (dupsOutra > 0) await logEntry(uploadId, 'WARN', `⚠️ ${dupsOutra} ficha(s) já cadastrada(s) por OUTRA empresa nesta mesma data — enviada(s) para Pendências. Confira de quem é o atendimento.`);
+      const dups = dupsProprios + dupsOutra;
 
       const prontos = Math.max(0, total - semDados - dups);
       await setUploadStatus(uploadId, 'extracted', { patients_found: total, current_step: `Aguardando cadastro (${prontos} prontos)...` });
