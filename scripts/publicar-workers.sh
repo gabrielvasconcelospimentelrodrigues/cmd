@@ -17,8 +17,8 @@ echo "== conferindo os tipos antes de subir =="
 (cd workers && npx tsc --noEmit)
 
 echo "== copiando os fontes =="
-tar --force-local -czf - -C workers src | \
-  ssh -i "$CHAVE" -o ConnectTimeout=25 "$SERVIDOR" "tar -xzf - -C $DESTINO"
+tar --force-local -cf - -C workers src | \
+  ssh -i "$CHAVE" -o ConnectTimeout=25 "$SERVIDOR" "tar -xf - -C $DESTINO"
 
 echo "== compilando e reiniciando =="
 ssh -i "$CHAVE" -o ConnectTimeout=25 "$SERVIDOR" \
