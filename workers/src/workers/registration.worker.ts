@@ -222,7 +222,11 @@ export function startRegistrationWorker(): Worker<UploadJob> {
           });
           let precisaRetomar = false; // travou → pausa, alerta, retoma em 30s
           let abortado = false; // usuário parou/excluiu durante o login → para limpo
-          let bloqueado = false; // o portal recusou o IP do servidor → parar e avisar
+          let bloqueado = false; // parar e avisar (IP recusado, 2FA velho, unidade errada)
+          // Motivo mostrado no painel. Sem isto, qualquer pausa aparecia como
+          // "Portal do governo bloqueou o acesso" — que e so UM dos motivos e
+          // manda procurar o problema no lugar errado.
+          let motivoPausa = 'Portal do governo bloqueou o acesso do nosso servidor';
           try {
             await automator.start();
             try {
@@ -239,6 +243,7 @@ export function startRegistrationWorker(): Worker<UploadJob> {
                 await connection.set(`ctrl:pause:${uploadId}`, '1', 'EX', 86400).catch(() => {});
                 abortado = true;
                 bloqueado = true;
+                motivoPausa = 'Unidade errada no CMD — nenhuma ficha foi cadastrada';
               } else if (e instanceof MfaRecusadoError) {
                 // Chave de 2 etapas velha: cada tentativa queima ~6 min e
                 // termina igual. Para a lista e deixa o motivo no log, senao
@@ -247,6 +252,7 @@ export function startRegistrationWorker(): Worker<UploadJob> {
                 await connection.set(`ctrl:pause:${uploadId}`, '1', 'EX', 86400).catch(() => {});
                 abortado = true;
                 bloqueado = true;
+                motivoPausa = 'Código de 2 etapas recusado — a chave 2FA desta conta precisa ser atualizada';
               } else if (e instanceof PortalBloqueadoError) {
                 // Sem acesso ao portal nada anda: insistir a cada 30s so acumula
                 // tentativa e esconde a causa. Pausa de verdade (flag no Redis,
@@ -356,7 +362,7 @@ export function startRegistrationWorker(): Worker<UploadJob> {
 
           if (bloqueado) {
             // Mantem o motivo visivel no painel, em vez do passo vazio.
-            await setUploadStatus(uploadId, 'paused', { current_step: 'Portal do governo bloqueou o acesso do nosso servidor' });
+            await setUploadStatus(uploadId, 'paused', { current_step: motivoPausa });
             return 'parado';
           }
 
