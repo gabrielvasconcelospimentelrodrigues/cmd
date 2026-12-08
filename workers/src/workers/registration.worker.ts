@@ -350,8 +350,14 @@ export function startRegistrationWorker(): Worker<UploadJob> {
                 await logEntry(uploadId, 'INFO', `✓ ${p.nome || p.cns} cadastrado no CMD-COLETA.`);
                 // VALIDAÇÃO da busca anti-duplicidade: acabou de cadastrar → a
                 // busca no CMD DEVE achar agora (>=1). Loga p/ confirmar o seletor.
-                const conf = await automator.contarContatosNoCmd(pd.cns).catch(() => -1);
-                await logEntry(uploadId, 'INFO', `[VALIDA DEDUP] ${p.nome || p.cns}: busca no CMD após cadastrar retornou ${conf} (esperado >=1).`);
+                // So quando a busca esta LIGADA (DEDUP_CMD=1). Desligada ela
+                // devolve -1 de imediato, e a linha aparecia em TODA ficha
+                // dizendo "retornou -1 (esperado >=1)" — o cliente lia isso
+                // como falha a cada cadastro bem-sucedido.
+                if (process.env.DEDUP_CMD === '1') {
+                  const conf = await automator.contarContatosNoCmd(pd.cns).catch(() => -1);
+                  await logEntry(uploadId, 'INFO', `[VALIDA DEDUP] ${p.nome || p.cns}: busca no CMD após cadastrar retornou ${conf} (esperado >=1).`);
+                }
               } else {
                 await marcarPaciente(p.id, 'error', (r.erro || 'erro').slice(0, 240));
                 errored++;
