@@ -7,7 +7,7 @@ import {
 } from '../lib/repo';
 import { proximaJanelaPermitida } from '../scheduling';
 import { verificarAcessoAutomacao } from '../lib/acesso';
-import { withLock } from '../lib/lock';
+import { withLock, lockAtivo } from '../lib/lock';
 import { decrypt } from '../lib/crypto';
 import { WebAutomator, ProfessionalNotFoundError, LoginAbortadoError, PortalBloqueadoError, EstabelecimentoErradoError, MfaRecusadoError, calcularIdade, type PatientData } from '../automation/web-automation';
 import { getMotorConfig, MOTOR_CONFIG_PADRAO } from '../lib/motor-config';
@@ -429,6 +429,13 @@ export function startRegistrationWorker(): Worker<UploadJob> {
         // (dedupe: não empilha). Se esse re-enqueue for engolido pelo BullMQ
         // (corrida do jobId ativo) e a lista orfanar, o WATCHDOG re-adiciona a
         // cada 30s e recupera.
+        // ESTA MESMA lista ja esta rodando noutro job (o usuario clicou em
+        // retomar com ela em execucao, ou o watchdog reenfileirou). Quem segura
+        // o terminal e ela propria: escrever "Na fila" aqui apagava o estado
+        // real, a lista aparecia como OCIOSA no painel mesmo cadastrando, e
+        // quem clicou achava que o botao nao fez nada. Sai quieto.
+        if (await lockAtivo(`upload:${uploadId}`)) return;
+
         const st = await statusDoUpload(uploadId);
         if (st !== 'paused' && st !== 'parado') {
           await setUploadStatus(uploadId, 'extracted', {

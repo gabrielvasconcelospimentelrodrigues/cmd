@@ -37,3 +37,8 @@ export async function withLock<T>(
     await connection.eval(delLua, 1, key, token).catch(() => {});
   }
 }
+
+/** Alguem detem este lock agora? (sem tentar tomar). */
+export async function lockAtivo(lockKey: string): Promise<boolean> {
+  return (await connection.exists(`lock:${lockKey}`)) === 1;
+}
