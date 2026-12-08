@@ -53,7 +53,11 @@ export async function recuperarUploadsTravados(forcar = false): Promise<void> {
     const { data: travados, error } = await supabaseAdmin
       .from('uploads')
       .select('id, status, clinic_account_id')
-      .in('status', ['registering'])
+      // 'registration_failed' tambem: a fila derruba o job por "stalled" sempre
+      // que o processo morre com ele ativo (todo restart/deploy). A lista ficava
+      // nesse estado para SEMPRE, porque nada reenfileira um envio falhado — e
+      // para o cliente parecia que o sistema simplesmente nao subia mais nada.
+      .in('status', ['registering', 'registration_failed'])
       .is('deleted_at', null);
 
     if (error) {
@@ -85,8 +89,13 @@ export async function recuperarUploadsTravados(forcar = false): Promise<void> {
         await verificationQueue.add('verificar', { uploadId: up.id }, { delay: 5_000 });
         await logEntry(up.id, 'WARN', '[RECUPERAÇÃO] Travado em registering sem pendentes — reenfileirado p/ verificação.');
       } else {
+        // Volta para 'registering' antes de reenfileirar: senao o painel segue
+        // mostrando a lista como falhada enquanto ela ja esta cadastrando.
+        if (up.status === 'registration_failed') {
+          await supabaseAdmin.from('uploads').update({ status: 'registering' }).eq('id', up.id);
+        }
         await registrationQueue.add('registrar', { uploadId: up.id }, { delay: 5_000 });
-        await logEntry(up.id, 'WARN', `[RECUPERAÇÃO] Travado em registering (${pendentes} pendentes) — reenfileirado p/ registro.`);
+        await logEntry(up.id, 'WARN', `[RECUPERAÇÃO] Travado em ${up.status} (${pendentes} pendentes) — reenfileirado p/ registro.`);
       }
     }
     console.warn(`[watchdog] ${travados.length} upload(s) travado(s) recuperado(s).`);
@@ -98,8 +107,17 @@ export async function recuperarUploadsTravados(forcar = false): Promise<void> {
 let timer: NodeJS.Timeout | null = null;
 
 export function startWatchdog(): void {
-  // Primeira passada após 10s forçada
-  setTimeout(() => void recuperarUploadsTravados(true), 10_000);
+  // PASSADAS DE BOOT (forcadas, furando o intervalo dinamico).
+  //
+  // Aos 10s nao basta: quando o processo morre com um job ativo (todo
+  // restart/deploy), o lock:upload:{id} da execucao morta ainda esta vivo
+  // (TTL 90s) e o laco abaixo PULA a lista — e dai o vigia voltava a esperar
+  // watchdog_interval_minutos para tentar de novo. A lista ficava parada esse
+  // tempo todo sem ninguem perceber. As passadas de 100s e 180s caem DEPOIS do
+  // lock expirar, entao todo reinicio se recupera sozinho em ~2 minutos.
+  for (const atraso of [10_000, 100_000, 180_000]) {
+    setTimeout(() => void recuperarUploadsTravados(true), atraso);
+  }
   // Roda uma checagem rápida a cada 30 segundos para verificar se passou o intervalo dinâmico
   timer = setInterval(() => void recuperarUploadsTravados(), 30_000);
 }
