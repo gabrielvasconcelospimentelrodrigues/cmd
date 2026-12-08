@@ -66,6 +66,7 @@ export async function recuperarUploadsTravados(forcar = false): Promise<void> {
     }
     if (!travados?.length) return;
 
+    let recuperados = 0;
     for (const up of travados) {
       // Se o lock DESTA lista está ativo, um worker está REALMENTE processando
       // ela agora (registro longo é normal: centenas de pacientes × ~30s).
@@ -73,6 +74,7 @@ export async function recuperarUploadsTravados(forcar = false): Promise<void> {
       // O lock é crash-resiliente (TTL 90s renovado), então expira logo se cair.
       const lockAtivo = await connection.exists(`lock:upload:${up.id}`);
       if (lockAtivo) continue;
+      recuperados++;
 
       // Sessão morreu sem rodar o finally (crash/restart) → limpa o marcador de
       // sessão para o tempo do relatório não inflar com a ociosidade. O tempo
@@ -98,7 +100,11 @@ export async function recuperarUploadsTravados(forcar = false): Promise<void> {
         await logEntry(up.id, 'WARN', `[RECUPERAÇÃO] Travado em ${up.status} (${pendentes} pendentes) — reenfileirado p/ registro.`);
       }
     }
-    console.warn(`[watchdog] ${travados.length} upload(s) travado(s) recuperado(s).`);
+    // Conta o que foi REALMENTE reenfileirado. Antes imprimia travados.length,
+    // o total da BUSCA: com uma lista rodando normalmente (lock ativo, pulada)
+    // o log dizia "1 upload recuperado" a cada passada, e parecia que o motor
+    // estava reenfileirando em laco. Perseguir esse fantasma custou tempo.
+    if (recuperados) console.warn(`[watchdog] ${recuperados} upload(s) travado(s) recuperado(s).`);
   } catch (err) {
     console.error('[watchdog] erro fatal:', err);
   }

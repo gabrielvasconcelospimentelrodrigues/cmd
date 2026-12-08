@@ -219,6 +219,17 @@ export class PortalBloqueadoError extends Error {}
 export class MfaRecusadoError extends Error {}
 
 /**
+ * O CMD-COLETA abriu, mas respondeu "Pera ai! Voce nao tem acesso - Faca o
+ * cadastro de um perfil para acessar o sistema".
+ *
+ * Nao e lentidao nem travamento nosso: a conta entrou no gov.br, mas o CMD nao
+ * reconhece um perfil dela. Sem isso NADA pode ser cadastrado, e o laco de
+ * login ficava 5 min reclicando contra essa tela, pausava e recomecava para
+ * sempre - segurando o terminal do cliente sem nunca dizer o que havia.
+ */
+export class SemAcessoCmdError extends Error {}
+
+/**
  * Saída do navegador por proxy, vinda de PROXY_URL — por exemplo
  * `http://usuario:senha@host:3128` ou `socks5://host:1080`.
  *
@@ -539,6 +550,7 @@ export class WebAutomator {
     const prazo = Date.now() + PROVISORIO_LOGIN_ATE_CONTATOS_MS;
     let dashboardOk = false;
     let tentativa = 0;
+    let semAcesso = 0;
     while (Date.now() < prazo && !dashboardOk) {
       // Parou/excluiu no meio do login? Aborta JÁ (não deixa fantasma rodando).
       if (this.opts.abortou && await this.opts.abortou().catch(() => false)) {
@@ -596,7 +608,24 @@ export class WebAutomator {
       dashboardOk = await this.page!.getByRole('button', { name: 'Incluir contato assistencial' })
         .first().waitFor({ state: 'visible', timeout: 30_000 }).then(() => true).catch(() => false);
 
-      if (!dashboardOk) await this.page!.waitForTimeout(2000);
+      if (!dashboardOk) {
+        // O CMD pode ter respondido "Voce nao tem acesso". Dar mais tempo nao
+        // muda nada: a tela so sai quando o perfil for cadastrado no portal.
+        // Confirma em DUAS passadas antes de desistir, para nao parar a lista
+        // por causa de uma tela momentanea no meio do redirecionamento.
+        if (await this.telaSemAcessoCmd(this.page!)) {
+          semAcesso++;
+          if (semAcesso >= 2) {
+            throw new SemAcessoCmdError(
+              'O CMD-COLETA abriu e respondeu "Voce nao tem acesso - faca o cadastro de um perfil ' +
+                'para acessar o sistema". A conta entra no gov.br normalmente, mas o CMD nao reconhece ' +
+                'um perfil dela, entao nenhuma ficha pode ser cadastrada. Isso se resolve no portal ' +
+                '(cadastrar/reativar o perfil desta conta no CMD-COLETA) - repetir aqui nao adianta.',
+            );
+          }
+        }
+        await this.page!.waitForTimeout(2000);
+      }
     }
 
     if (!dashboardOk) {
@@ -609,6 +638,28 @@ export class WebAutomator {
     await this.selecionarPerfilCmd();
     await this.ajustarEstabelecimento();
     this.passo('Login concluído — CMD-COLETA aberto.');
+  }
+
+  /**
+   * A tela de recusa do CMD ("Pera ai! / Voce nao tem acesso").
+   *
+   * Casa pelo TEXTO, nao por seletor: o portal e Angular e as classes mudam.
+   * Exige o texto do corpo ("cadastro de um perfil") E o botao SAIR, que so
+   * existem juntos nessa tela - assim um "nao tem acesso" solto de outra tela
+   * nao derruba a lista por engano.
+   */
+  private async telaSemAcessoCmd(page: Page): Promise<boolean> {
+    const corpo = await page
+      .getByText(/cadastro de um perfil para acessar o sistema/i)
+      .first()
+      .isVisible({ timeout: 2000 })
+      .catch(() => false);
+    if (!corpo) return false;
+    return await page
+      .getByText(/^\s*SAIR\s*$/i)
+      .first()
+      .isVisible({ timeout: 2000 })
+      .catch(() => false);
   }
 
   /**

@@ -9,7 +9,7 @@ import { proximaJanelaPermitida } from '../scheduling';
 import { verificarAcessoAutomacao } from '../lib/acesso';
 import { withLock, lockAtivo } from '../lib/lock';
 import { decrypt } from '../lib/crypto';
-import { WebAutomator, ProfessionalNotFoundError, LoginAbortadoError, PortalBloqueadoError, EstabelecimentoErradoError, MfaRecusadoError, calcularIdade, type PatientData } from '../automation/web-automation';
+import { WebAutomator, ProfessionalNotFoundError, LoginAbortadoError, PortalBloqueadoError, EstabelecimentoErradoError, MfaRecusadoError, SemAcessoCmdError, calcularIdade, type PatientData } from '../automation/web-automation';
 import { getMotorConfig, MOTOR_CONFIG_PADRAO } from '../lib/motor-config';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -253,6 +253,15 @@ export function startRegistrationWorker(): Worker<UploadJob> {
                 abortado = true;
                 bloqueado = true;
                 motivoPausa = 'Código de 2 etapas recusado — a chave 2FA desta conta precisa ser atualizada';
+              } else if (e instanceof SemAcessoCmdError) {
+                // Perfil da conta nao existe/nao vale no CMD. Nenhuma ficha
+                // sobe assim, e o laco de login queimaria o terminal do
+                // cliente para sempre. Para e diz exatamente o que fazer.
+                await logEntry(uploadId, 'ERROR', `⛔ ${(e as Error).message} Lista pausada.`);
+                await connection.set(`ctrl:pause:${uploadId}`, '1', 'EX', 86400).catch(() => {});
+                abortado = true;
+                bloqueado = true;
+                motivoPausa = 'O CMD não reconhece um perfil desta conta — é preciso cadastrar/reativar o perfil no portal';
               } else if (e instanceof PortalBloqueadoError) {
                 // Sem acesso ao portal nada anda: insistir a cada 30s so acumula
                 // tentativa e esconde a causa. Pausa de verdade (flag no Redis,
