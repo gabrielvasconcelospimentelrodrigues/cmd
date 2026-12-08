@@ -529,3 +529,21 @@ export async function marcarDuplicadosDeOutraEmpresa(uploadId: number, tenantId:
   }
   return barrar.length;
 }
+
+/**
+ * Quantas fichas ainda esperam cadastro neste envio.
+ *
+ * A lista de pendentes e lida UMA vez no comeco da passada. Se alguem reenviar
+ * uma ficha das Pendencias enquanto a lista roda, ela vira `pending_registration`
+ * depois disso — a passada em curso nao a enxerga, e no fim o envio era marcado
+ * como concluido mesmo com ficha pendente. A ficha ficava presa para sempre, e
+ * para quem clicou parecia que o botao nao fez nada.
+ */
+export async function pendentesRestantes(uploadId: number): Promise<number> {
+  const { count } = await supabaseAdmin
+    .from('patient_records')
+    .select('id', { head: true, count: 'exact' })
+    .eq('upload_id', uploadId)
+    .eq('status', 'pending_registration');
+  return count ?? 0;
+}

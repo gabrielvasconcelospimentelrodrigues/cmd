@@ -3,7 +3,7 @@ import { bullConnection, connection } from '../lib/redis';
 import { QUEUE, type UploadJob, registrationQueue, verificationQueue } from '../queues';
 import { env } from '../config/env';
 import {
-  logEntry, setUploadStatus, getUploadComConta, listarPendentes, marcarPaciente, atualizarContadores, statusDoUpload, registrarExecucao, contarStatus, acrescentarTempoAtivo, jaCadastrado, marcarDuplicados, marcarDuplicadosDeOutraEmpresa, reenfileirarErros, terminaisContratados, estabelecimentosUsados,
+  logEntry, setUploadStatus, getUploadComConta, listarPendentes, marcarPaciente, atualizarContadores, statusDoUpload, registrarExecucao, contarStatus, acrescentarTempoAtivo, jaCadastrado, marcarDuplicados, marcarDuplicadosDeOutraEmpresa, reenfileirarErros, pendentesRestantes, terminaisContratados, estabelecimentosUsados,
 } from '../lib/repo';
 import { proximaJanelaPermitida } from '../scheduling';
 import { verificarAcessoAutomacao } from '../lib/acesso';
@@ -397,6 +397,17 @@ export function startRegistrationWorker(): Worker<UploadJob> {
             await logEntry(uploadId, 'INFO', `Rodada extra ${ronda}/${maxRondasRetry}: refazendo ${reset} que deram erro.`);
             return 'refazendo';
           }
+        }
+
+        // Ficha reenviada das Pendencias DEPOIS que a passada comecou nao estava
+        // na lista lida no inicio. Marcar 'done' com ela pendente a prendia para
+        // sempre: nada mais reenfileira um envio concluido.
+        const sobraram = await pendentesRestantes(uploadId);
+        if (sobraram > 0 && !(await pausouOuParou(uploadId))) {
+          await setUploadStatus(uploadId, 'registering', { current_step: `Cadastrando ${sobraram} ficha(s) reenviada(s)…` });
+          await registrationQueue.add('registrar', { uploadId }, { delay: 3000 });
+          await logEntry(uploadId, 'INFO', `${sobraram} ficha(s) reenviada(s) durante a execução — cadastrando agora.`);
+          return 'refazendo';
         }
 
         await setUploadStatus(uploadId, 'done', { current_step: '', registro_concluido_em: new Date().toISOString() });
