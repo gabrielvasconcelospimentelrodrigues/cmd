@@ -20,6 +20,12 @@ const URL_LOGIN = 'https://acesso.saude.gov.br/login';
 // o loop de reinsistência em login()).  [pendência lembrada ao usuário]
 const PROVISORIO_LOGIN_ATE_CONTATOS_MS = 5 * 60_000;
 
+// Telas do firewall do gov.br na frente do login (ver conferirDesafioDoPortal).
+const DESAFIO_CAPTCHA = /One More Step|complete the security check to access|Why do I have to complete a CAPTCHA/i;
+const VERIFICACAO_NAVEGADOR = /Checking your browser before accessing/i;
+// A verificação automática some em segundos num navegador comum; passou disso, travou.
+const PRAZO_VERIFICACAO_NAVEGADOR_MS = 30_000;
+
 // Códigos de procedimento (SIGTAP) — porta de PROCEDURE_CODES (web_automation.py).
 // 1 a 5 (+7) valem a partir de 9 anos; 6 substitui o 1 para 0 a 8 anos.
 const PROCEDURE_CODES: Record<number, [string, string]> = {
@@ -410,6 +416,7 @@ export class WebAutomator {
     this.passo('Abrindo o portal Acesso Saúde...');
     const resposta = await page.goto(URL_LOGIN);
     await this.conferirBloqueioDoPortal(page, resposta);
+    await this.conferirDesafioDoPortal();
 
     // Tela inicial do app pode ter um botão "Entrar" antes do formulário.
     await page.getByRole('button', { name: 'Entrar', exact: true }).click({ timeout: 5000 }).catch(() => {});
@@ -430,6 +437,9 @@ export class WebAutomator {
         await page.fill('#username', this.opts.username);
         await page.fill('#password', this.opts.password);
         await page.click('#entrar');
+        // O firewall pode intercalar a verificação de navegador entre a senha e o MFA.
+        await page.waitForTimeout(1500);
+        await this.conferirDesafioDoPortal();
 
         // Tela de MFA?
         try {
@@ -457,6 +467,7 @@ export class WebAutomator {
     // Espera a URL PARAR de mudar antes de tocar na página — assim evitamos o
     // "Execution context was destroyed" que acontecia ao mexer no meio do redirect.
     await this.esperarUrlEstavel(page, 25_000);
+    await this.conferirDesafioDoPortal();
 
     // [DEBUG] Salva screenshot + HTML em DISCO (uma vez) pra inspeção real da
     // tela de perfil. Escrever em disco é mais robusto que console.log (não
@@ -488,6 +499,8 @@ export class WebAutomator {
       if (this.opts.abortou && await this.opts.abortou().catch(() => false)) {
         throw new LoginAbortadoError('Login interrompido — envio parado/excluído pelo usuário.');
       }
+      // Desafio "não sou um robô" do firewall: parar já, sem gastar os 5 min.
+      await this.conferirDesafioDoPortal();
       tentativa++;
       const restanteMin = Math.max(0, Math.ceil((prazo - Date.now()) / 60_000));
       this.passo(`Abrindo CMD-COLETA (tentativa ${tentativa}, até ${restanteMin} min)...`);
@@ -642,6 +655,52 @@ export class WebAutomator {
         'Não é senha nem 2FA: o acesso é barrado antes da tela de login.' +
         (id ? ` Identificador de suporte do portal: ${id}.` : ''),
     );
+  }
+
+  /**
+   * O mesmo firewall (F5) também pode responder com a página "One More Step":
+   * uma verificação "não sou um robô" (reCAPTCHA) antes de liberar o
+   * scpa-backend.saude.gov.br. É o portal recusando acesso automatizado vindo
+   * do nosso servidor — o robô não resolve CAPTCHA, e insistir só piora a
+   * reputação do IP. Sem esta checagem o laço de login ficava 5 min parado
+   * nessa tela e a lista voltava a tentar a cada 30s, indefinidamente.
+   * Confere todas as abas, porque o desafio pode surgir na aba nova do CMD.
+   */
+  private async conferirDesafioDoPortal(): Promise<void> {
+    const abas = this.context?.pages() ?? (this.page ? [this.page] : []);
+    for (const aba of abas) {
+      const corpo = await aba.content().catch(() => '');
+      if (DESAFIO_CAPTCHA.test(corpo)) {
+        throw new PortalBloqueadoError(
+          'O portal do governo exigiu a verificação "não sou um robô" (CAPTCHA) para o acesso do nosso servidor. ' +
+            'Não é senha nem 2FA: o firewall do gov.br está barrando o acesso automatizado.',
+        );
+      }
+      if (VERIFICACAO_NAVEGADOR.test(corpo) && !(await this.verificacaoDoNavegadorPassou(aba))) {
+        throw new PortalBloqueadoError(
+          'O portal do governo prendeu o robô na tela "Checking your browser" (verificação automática de navegador) ' +
+            `por mais de ${PRAZO_VERIFICACAO_NAVEGADOR_MS / 1000}s. Não é senha nem 2FA: o firewall do gov.br está barrando o acesso automatizado.`,
+        );
+      }
+    }
+  }
+
+  /**
+   * Tela "Checking your browser before accessing acesso.saude.gov.br": o
+   * firewall roda uma checagem automática e redireciona sozinho em segundos.
+   * Só espera ela terminar, sem interagir. Se não sair do lugar no prazo,
+   * o portal está segurando o robô ali, e insistir não adianta.
+   */
+  private async verificacaoDoNavegadorPassou(aba: Page): Promise<boolean> {
+    this.passo('O portal do gov.br está verificando o navegador, aguardando...');
+    const fim = Date.now() + PRAZO_VERIFICACAO_NAVEGADOR_MS;
+    while (Date.now() < fim) {
+      if (aba.isClosed()) return true;
+      await aba.waitForTimeout(2000).catch(() => {});
+      const corpo = await aba.content().catch(() => null); // null = navegando
+      if (corpo !== null && !VERIFICACAO_NAVEGADOR.test(corpo)) return true;
+    }
+    return false;
   }
 
   /** Texto do estabelecimento ativo na barra lateral (sem abrir o seletor). */
