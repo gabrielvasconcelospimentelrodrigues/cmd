@@ -323,6 +323,15 @@ export function startRegistrationWorker(): Worker<UploadJob> {
               try {
                 r = await comTimeout(cadastrarComRetry(automator, pd, uploadId, nCmdAntes), cadastroTimeoutMs, 'cadastro');
               } catch (e) {
+                if (e instanceof PortalBloqueadoError) {
+                  // O portal barrou no relogin, no meio do lote: mesma conduta
+                  // do bloqueio no login — pausa de verdade e motivo no log.
+                  await logEntry(uploadId, 'ERROR', `⛔ ${(e as Error).message} Lista pausada — repetir não resolve.`);
+                  await connection.set(`ctrl:pause:${uploadId}`, '1', 'EX', 86400).catch(() => {});
+                  abortado = true;
+                  bloqueado = true;
+                  break;
+                }
                 // Esse paciente TRAVOU. Recupera a sessão p/ os próximos e o
                 // manda para Pendências (não congela o lote inteiro).
                 // DEBUG: fotografa a tela travada ANTES de recuperar (ex.: erro
@@ -585,6 +594,9 @@ async function cadastrarComRetry(automator: WebAutomator, pd: PatientData, uploa
     await logEntry(uploadId, 'INFO', `${quem}: ok na 3ª tentativa (sessão nova).`);
     return { ok: true };
   } catch (e) {
+    // Bloqueio do portal no relogin não é erro desta ficha: sobe para a lista
+    // pausar, em vez de cada ficha seguinte tentar (e relogar) de novo.
+    if (e instanceof PortalBloqueadoError) throw e;
     await automator.recuperarParaContatos();
     return { ok: false, erro: (e as Error).message };
   }
