@@ -240,6 +240,17 @@ export class SemAcessoCmdError extends Error {}
  *
  * Sem a variável nada muda — o navegador sai direto, como sempre saiu.
  */
+/**
+ * Reconhece a pagina de desafio do firewall (F5) pelo TEXTO.
+ *
+ * Exige as frases proprias do interstitial — nao basta "captcha" solto, que
+ * tambem aparece em script do gov.br e derrubaria logins bons por engano.
+ */
+function textoDeDesafioCaptcha(corpo: string): boolean {
+  if (/complete the security check to access/i.test(corpo)) return true;
+  return /One More Step/i.test(corpo) && /Why do I have to complete a CAPTCHA/i.test(corpo);
+}
+
 function proxyDoAmbiente(): { server: string; username?: string; password?: string } | null {
   const bruto = (process.env.PROXY_URL ?? '').trim();
   if (!bruto) return null;
@@ -477,7 +488,17 @@ export class WebAutomator {
         if (!naTelaMfa) {
           await page.fill('#username', this.opts.username);
           await page.fill('#password', this.opts.password);
-          await page.click('#entrar');
+          try {
+            await page.click('#entrar');
+          } catch (err) {
+            // O botao so some assim quando a pagina deixou de ser a de login.
+            // O caso real: o firewall trocou a tela por um CAPTCHA no meio do
+            // caminho, e o erro subia como "page.click: Timeout ... #entrar" —
+            // generico, entao a lista relogava a cada 30s para sempre. Confere
+            // o bloqueio ANTES de deixar o erro generico subir.
+            await this.conferirBloqueioDoPortal(page, null);
+            throw err;
+          }
         }
 
         // Tela de MFA?
@@ -613,6 +634,10 @@ export class WebAutomator {
         // muda nada: a tela so sai quando o perfil for cadastrado no portal.
         // Confirma em DUAS passadas antes de desistir, para nao parar a lista
         // por causa de uma tela momentanea no meio do redirecionamento.
+        // O desafio do firewall tambem aparece AQUI, depois do "ACESSAR".
+        // Sem isto, os 5 min do laco eram gastos reclicando contra o CAPTCHA.
+        await this.conferirBloqueioDoPortal(this.page!, null);
+
         if (await this.telaSemAcessoCmd(this.page!)) {
           semAcesso++;
           if (semAcesso >= 2) {
@@ -741,6 +766,20 @@ export class WebAutomator {
   private async conferirBloqueioDoPortal(page: Page, resposta: Response | null): Promise<void> {
     const status = resposta?.status() ?? 0;
     const corpo = await page.content().catch(() => '');
+    // O MESMO firewall tem uma segunda forma de barrar: em vez de recusar com
+    // 403, devolve um desafio CAPTCHA ("One More Step"). Vem com HTTP 200,
+    // entao a checagem por status nao pegava — e a lista ficava em laco de
+    // login ate alguem olhar a tela ao vivo. Nenhum robo resolve CAPTCHA:
+    // insistir so reforca a suspeita de bot no firewall.
+    if (textoDeDesafioCaptcha(corpo)) {
+      throw new PortalBloqueadoError(
+        'O firewall do portal apresentou um CAPTCHA ("One More Step — complete the security check") ' +
+          'em vez da tela de login. Isso acontece quando o IP de saída que usamos é marcado como suspeito. ' +
+          'Não é senha nem 2FA, e não há como a automação resolver um CAPTCHA: ou o bloqueio cai sozinho ' +
+          'depois de um tempo, ou é preciso sair por outro IP.',
+      );
+    }
+
     const recusado = /The requested URL was rejected|Error 403 - Forbidden/i.test(corpo);
     if (status !== 403 && !recusado) return;
     const id = corpo.match(/support ID is\s*([0-9a-f-]+)/i)?.[1] ?? '';
