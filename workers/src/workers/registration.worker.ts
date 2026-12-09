@@ -390,6 +390,46 @@ export function startRegistrationWorker(): Worker<UploadJob> {
           }
 
           if (precisaRetomar) {
+            // FREIO CONTRA RAJADA DE LOGIN.
+            //
+            // Este retry nao tinha limite. Quando a falha era no LOGIN, cada
+            // volta abria uma sessao NOVA no portal a cada 30s — e foi assim
+            // que uma lista sozinha disparou ~12 logins em 25 min e fez o
+            // firewall marcar nosso acesso como robo. O estrago nao fica na
+            // lista: depois disso NENHUMA conta conseguia entrar, porque a
+            // reputacao e do IP de saida, que e o mesmo para todos os clientes.
+            //
+            // Entao: so conta como "sem progresso" a volta que nao cadastrou
+            // nem errou nenhuma ficha (ou seja, nem chegou a trabalhar). Cinco
+            // dessas seguidas e a lista para e explica. Qualquer progresso
+            // zera o contador; ele tambem expira sozinho em 30 min, para uma
+            // retomada manual mais tarde comecar do zero.
+            const chaveFalhas = `falhas:login:${uploadId}`;
+            let falhas = 0;
+            if (registered === 0 && errored === 0) {
+              falhas = await connection.incr(chaveFalhas).catch(() => 0);
+              await connection.expire(chaveFalhas, 1800).catch(() => {});
+            } else {
+              await connection.del(chaveFalhas).catch(() => {});
+            }
+
+            if (falhas >= 5) {
+              await connection.del(chaveFalhas).catch(() => {});
+              await logEntry(
+                uploadId,
+                'ERROR',
+                '⛔ A lista tentou entrar no portal 5 vezes seguidas sem conseguir, e nenhuma ficha subiu. ' +
+                  'Pausei em vez de continuar tentando: repetir login em sequência faz o firewall do portal ' +
+                  'marcar nosso acesso como robô, e aí nem as outras listas conseguem entrar. ' +
+                  'Espere um pouco e aperte play — nada foi perdido.',
+              );
+              await connection.set(`ctrl:pause:${uploadId}`, '1', 'EX', 86400).catch(() => {});
+              await setUploadStatus(uploadId, 'paused', {
+                current_step: 'Pausada — não foi possível entrar no portal após 5 tentativas',
+              });
+              return 'parado';
+            }
+
             // PAUSA + ALERTA + 30s + CONTINUA de onde parou (contadores e tempo
             // preservados; só os pacientes pendentes serão processados).
             await setUploadStatus(uploadId, 'registering', { current_step: 'Travou — retomando em 30s de onde parou…' });
